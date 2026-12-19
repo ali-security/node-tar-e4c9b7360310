@@ -463,3 +463,32 @@ t.test('max decompression ratio', async t => {
 
   t.end()
 })
+
+t.test('files filter with a very deep unlisted path', async t => {
+  const dir = path.resolve(extractdir, 'deep-filter')
+  await rimraf(dir)
+  await mkdirp(dir)
+  t.teardown(() => rimraf(dir))
+
+  const deep = 'y/' + 'a/'.repeat(100000) + 'b'
+  const data = makeTar([
+    new Pax({ path: deep }, false).encode(),
+    { path: 'placeholder', type: 'File', size: 0 },
+    { path: 'x/f', type: 'File', size: 2 },
+    'x\n',
+    '',
+    '',
+  ])
+
+  await new Promise((resolve, reject) => {
+    const u = x({ cwd: dir }, ['x'])
+    u.on('close', resolve)
+    u.on('error', reject)
+    u.end(data)
+  })
+  t.same(fs.readdirSync(dir), ['x'])
+  t.equal(fs.readFileSync(path.resolve(dir, 'x/f'), 'utf8'), 'x\n')
+
+  x({ cwd: dir, sync: true }, ['x']).end(data)
+  t.same(fs.readdirSync(dir), ['x'])
+})

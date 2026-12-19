@@ -227,3 +227,45 @@ t.test('noResume option', t => {
 
   t.end()
 })
+
+t.test('files filter looks at each parent directory', t => {
+  const Pax = require('../lib/pax.js')
+  const makeTar = require('./make-tar.js')
+  const deep = 'a/'.repeat(150) + 'b'
+  const long = 'a/'.repeat(100000) + 'b'
+  const paths = [
+    'x/y',
+    'x/' + deep,
+    '/abs/dir/' + deep,
+    'y/' + deep,
+    '/abs/' + deep,
+    'p//q/r',
+    'p/q/r',
+    'x/' + long,
+    'y/' + long,
+    '/x/' + long,
+  ]
+  const chunks = []
+  paths.forEach(p => {
+    chunks.push(new Pax({ path: p }, false).encode())
+    chunks.push({ path: 'placeholder', type: 'File', size: 0 })
+  })
+  chunks.push('', '')
+  const data = makeTar(chunks)
+
+  const found = []
+  const p = list({
+    onentry: entry => found.push(entry.path),
+  }, ['x', '/abs/dir', 'p//q'])
+  p.on('end', () => {
+    t.same(found, [
+      'x/y',
+      'x/' + deep,
+      '/abs/dir/' + deep,
+      'p//q/r',
+      'x/' + long,
+    ])
+    t.end()
+  })
+  p.end(data)
+})
