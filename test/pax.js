@@ -399,3 +399,64 @@ t.test('every known pax key is parsed to its proper type', t => {
     'unknown keys are not kept')
   t.end()
 })
+
+// One PAX record: "<length> <key>=<value>\n"
+const rec = (k, v) => {
+  const tail = ` ${k}=${v}\n`
+  const len = Buffer.byteLength(tail)
+  let n = len + 1
+  while (String(n).length + len !== n) {
+    n = String(n).length + len
+  }
+  return n + tail
+}
+
+t.test('records are framed by their length', t => {
+  // a newline in a value does not start a new record
+  const forged = Pax.parse('37 comment=x\n24 path=forged-name.txt\n',
+    null, false)
+  t.equal(forged.comment, 'x\n24 path=forged-name.txt')
+  t.equal(forged.path, null)
+
+  // a value with a newline in it survives encode and parse
+  const path = 'a\nb\0'
+  t.equal(Pax.parse(new Pax({ path }).encodeBody(), null, false).path,
+    'a\nb')
+  t.equal(Pax.parse('14 path=a\nb\0c\n', null, false).path, 'a\nb')
+  // a NUL ends the value, also before a line break
+  t.equal(Pax.parse('14 path=a\0b\nc\n', null, false).path, 'a')
+
+  // stop at the first malformed record
+  for (const bad of ['path=a\n', '99 path=a\n', '3 path=a\n', '9 path=ab']) {
+    const parsed = Pax.parse('9 gid=20\n' + bad + '8 uid=1\n', null, false)
+    t.equal(parsed.gid, 20, `record before ${JSON.stringify(bad)} is read`)
+    t.equal(parsed.uid, null, `stop at ${JSON.stringify(bad)}`)
+  }
+  t.equal(Pax.parse('9 gid=20\n8 uid=1\n', null, false).uid, 1,
+    'a well-formed record after it is read')
+  t.end()
+})
+
+t.test('numbers are decimal digits only', t => {
+  const keys = ['size', 'gid', 'uid', 'SCHILY.dev', 'SCHILY.ino',
+    'SCHILY.nlink']
+  for (const k of keys) {
+    const key = k.replace(/^SCHILY\./, '')
+    t.equal(Pax.parse(rec(k, '123'), null, false)[key], 123,
+      `${k}=123 is read`)
+    for (const v of ['Infinity', '1e3', '-5', '1.5', 'abc', '0x10', '',
+      '99999999999999999999']) {
+      t.equal(Pax.parse(rec(k, v), null, false)[key], null,
+        `${k}=${v} is ignored`)
+    }
+  }
+  t.equal(Pax.parse(rec('size', '0512'), null, false).size, 512,
+    'a leading zero is still decimal')
+  for (const k of ['atime', 'mtime', 'ctime']) {
+    t.same(Pax.parse(rec(k, '1491436800'), null, false)[k],
+      new Date('2017-04-06'), `${k} is read`)
+    t.equal(Pax.parse(rec(k, 'abc'), null, false)[k], null,
+      `${k} that is not a number is ignored`)
+  }
+  t.end()
+})
