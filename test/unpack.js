@@ -4274,3 +4274,357 @@ t.test('drive and UNC roots are stripped from linkpath on windows', t => {
 
   t.end()
 })
+
+// CVE-2026-26960: fs.link() and fs.symlink() resolve every directory part of
+// the target they are handed, so a symbolic link anywhere along the linkpath
+// of a link entry makes the new link a handle on a file outside of the
+// extraction directory, even though the linkpath itself holds no '..' and no
+// root for the linkpath sanitizer to catch.
+const SYMLINK_ERROR = 'TAR_SYMLINK_ERROR: Cannot extract through symbolic link'
+
+t.test('no linking through a symlink', t => {
+  // symbolic link chains made by the archive itself.  Their linkpaths look
+  // harmless, because path.resolve() collapses 'up/..' lexically and never
+  // asks the file system what 'up' really is.  With the cwd at '<dir>/x',
+  // 'a/b/escape' really leads to '<dir>', outside of the cwd.
+  const chains = {
+    'up/..': [
+      { type: 'SymbolicLink', path: 'a/b/up', linkpath: '../..' },
+      { type: 'SymbolicLink', path: 'a/b/escape', linkpath: 'up/..' },
+    ],
+    // the chain from the advisory
+    'c/up/../..': [
+      { type: 'SymbolicLink', path: 'a/b/c/up', linkpath: '../..' },
+      { type: 'SymbolicLink', path: 'a/b/escape', linkpath: 'c/up/../..' },
+    ],
+  }
+  const types = ['Link', 'SymbolicLink']
+
+  const refused = {
+    message: SYMLINK_ERROR,
+    code: 'TAR_ENTRY_ERROR',
+    symlink: /a.b.escape$/,
+    path: /a.b.escape.exploited-file$/,
+  }
+
+  const setup = t => path.resolve(t.testdir({
+    x: {},
+    'exploited-file': 'original content',
+  }), 'x')
+
+  const checkWarnings = (t, warnings) => {
+    t.strictSame(warnings.map(w => [w[0], w[1]]),
+      [['TAR_ENTRY_ERROR', SYMLINK_ERROR]],
+      'refused because of the symbolic link')
+    t.match(warnings[0][2], refused)
+  }
+
+  const check = (t, cwd) => {
+    const dir = path.dirname(cwd)
+    t.equal(fs.lstatSync(cwd + '/a/b/escape').isSymbolicLink(), true,
+      'the symbolic links themselves are still made')
+    // windows resolves '..' in a symlink target lexically
+    if (!isWindows) {
+      // the chain really does lead out of the cwd: ask the kernel, by
+      // writing through it
+      fs.writeFileSync(cwd + '/a/b/escape/probe', 'x')
+      t.equal(fs.readFileSync(dir + '/probe', 'utf8'), 'x',
+        'the symbolic link chain resolves outside of the cwd')
+    }
+    t.throws(() => fs.lstatSync(cwd + '/exploit'), { code: 'ENOENT' },
+      'no link made through the symbolic link')
+    // had the link been made, this would write through it to the file
+    // outside of the cwd
+    fs.writeFileSync(cwd + '/exploit', 'pwned')
+    t.equal(fs.readFileSync(dir + '/exploited-file', 'utf8'),
+      'original content', 'the file outside of the cwd is not written to')
+    t.end()
+  }
+
+  for (const [name, chain] of Object.entries(chains)) {
+    for (const type of types) {
+      t.test(`${type} through ${name}`, t => {
+        const data = makeTar(chain.concat([
+          {
+            type,
+            path: 'exploit',
+            linkpath: 'a/b/escape/exploited-file',
+            mode: 0o755,
+          },
+          '',
+          '',
+        ]))
+
+        t.test('async', t => {
+          const cwd = setup(t)
+          const warnings = []
+          new Unpack({
+            cwd,
+            onwarn: (c, w, d) => warnings.push([c, w, d]),
+          }).on('close', () => {
+            checkWarnings(t, warnings)
+            check(t, cwd)
+          }).end(data)
+        })
+
+        t.test('sync', t => {
+          const cwd = setup(t)
+          const warnings = []
+          new UnpackSync({
+            cwd,
+            onwarn: (c, w, d) => warnings.push([c, w, d]),
+          }).end(data)
+          checkWarnings(t, warnings)
+          check(t, cwd)
+        })
+
+        t.test('async strict', t => {
+          const cwd = setup(t)
+          const errors = []
+          new Unpack({ cwd, strict: true })
+            .on('error', er => errors.push(er))
+            .on('close', () => {
+              t.equal(errors.length, 1, 'one error')
+              t.match(errors[0], refused, 'raised as an error')
+              check(t, cwd)
+            }).end(data)
+        })
+
+        t.test('sync strict', t => {
+          const cwd = setup(t)
+          t.throws(() => new UnpackSync({ cwd, strict: true }).end(data),
+            refused, 'thrown as an error')
+          check(t, cwd)
+        })
+
+        t.end()
+      })
+    }
+  }
+
+  t.end()
+})
+
+// CVE-2026-26960: the same with a symbolic link that is already on disk in
+// the cwd when the archive is unpacked, left there by an earlier archive or
+// by anything else.  The archive is then a single link entry whose linkpath,
+// 'x/victim.txt', holds nothing at all for the linkpath sanitizer to catch.
+t.test('no linking through a symlink already on disk', t => {
+  const VICTIM = 'original content'
+  const types = ['Link', 'SymbolicLink']
+
+  // 'x' is a symbolic link in the cwd to a directory outside of it.  It is
+  // a junction on windows, which needs no extra privileges to make.
+  const setup = t => {
+    const dir = t.testdir({
+      cwd: {},
+      outside: { 'victim.txt': VICTIM },
+    })
+    fs.symlinkSync(path.resolve(dir, 'outside'), path.resolve(dir, 'cwd/x'),
+      'junction')
+    return dir
+  }
+
+  for (const type of types) {
+    t.test(type, t => {
+      const data = makeTar([
+        { type, path: 'exploit', linkpath: 'x/victim.txt', mode: 0o755 },
+        '',
+        '',
+      ])
+
+      const check = (t, dir, warnings) => {
+        const cwd = path.resolve(dir, 'cwd')
+        t.strictSame(warnings.map(w => [w[0], w[1]]),
+          [['TAR_ENTRY_ERROR', SYMLINK_ERROR]],
+          'refused because of the symbolic link')
+        t.match(warnings[0][2], {
+          symlink: /x$/,
+          path: /x.victim\.txt$/,
+        })
+        t.equal(fs.lstatSync(cwd + '/x').isSymbolicLink(), true,
+          'the symbolic link in the way is left alone')
+        t.throws(() => fs.lstatSync(cwd + '/exploit'), { code: 'ENOENT' },
+          'no link made through the symbolic link')
+        // had the link been made, this would write through it to the file
+        // outside of the cwd
+        fs.writeFileSync(cwd + '/exploit', 'pwned')
+        t.equal(fs.readFileSync(dir + '/outside/victim.txt', 'utf8'), VICTIM,
+          'the file outside of the cwd is not written to')
+        t.end()
+      }
+
+      t.test('async', t => {
+        const dir = setup(t)
+        const warnings = []
+        new Unpack({
+          cwd: path.resolve(dir, 'cwd'),
+          onwarn: (c, w, d) => warnings.push([c, w, d]),
+        }).on('close', () => check(t, dir, warnings)).end(data)
+      })
+
+      t.test('sync', t => {
+        const dir = setup(t)
+        const warnings = []
+        new UnpackSync({
+          cwd: path.resolve(dir, 'cwd'),
+          onwarn: (c, w, d) => warnings.push([c, w, d]),
+        }).end(data)
+        check(t, dir, warnings)
+      })
+
+      t.test('preservePaths opts out', t => {
+        // preservePaths means "do exactly what the archive says", so the
+        // walk is skipped, and the link is made through the symlink
+        const checkMade = (t, dir, warnings) => {
+          t.strictSame(warnings, [], 'no warnings')
+          t.equal(fs.readFileSync(dir + '/cwd/exploit', 'utf8'), VICTIM,
+            'the link was made through the symbolic link')
+          t.end()
+        }
+
+        t.test('async', t => {
+          const dir = setup(t)
+          const warnings = []
+          new Unpack({
+            cwd: path.resolve(dir, 'cwd'),
+            preservePaths: true,
+            onwarn: (c, w) => warnings.push([c, w]),
+          }).on('close', () => checkMade(t, dir, warnings)).end(data)
+        })
+
+        t.test('sync', t => {
+          const dir = setup(t)
+          const warnings = []
+          new UnpackSync({
+            cwd: path.resolve(dir, 'cwd'),
+            preservePaths: true,
+            onwarn: (c, w) => warnings.push([c, w]),
+          }).end(data)
+          checkMade(t, dir, warnings)
+        })
+
+        t.end()
+      })
+
+      t.end()
+    })
+  }
+
+  t.end()
+})
+
+// the walk must not get in the way of links with no symbolic link along
+// their target: those are made as before, also when the cwd is itself a
+// symbolic link (as /tmp is on macOS), and a target that is not there is
+// left for the link itself to fail on.
+t.test('links with no symlink in the way are still made', t => {
+  const data = makeTar([
+    {
+      type: 'Directory',
+      path: 'real',
+    },
+    {
+      type: 'File',
+      path: 'real/file',
+      size: 'hello'.length,
+    },
+    'hello',
+    {
+      type: 'Link',
+      path: 'hard',
+      linkpath: 'real/file',
+    },
+    {
+      // '.' and empty parts name the directory they are in
+      type: 'Link',
+      path: 'hard-dot',
+      linkpath: './real//file',
+    },
+    {
+      type: 'SymbolicLink',
+      path: 'real/sym',
+      linkpath: 'file',
+    },
+    {
+      // resolves to the cwd itself
+      type: 'SymbolicLink',
+      path: 'real/up',
+      linkpath: '..',
+    },
+    {
+      type: 'SymbolicLink',
+      path: 'dangling',
+      linkpath: 'no/such/target',
+    },
+    {
+      type: 'Link',
+      path: 'hard-missing',
+      linkpath: 'no/such/target',
+    },
+    '',
+    '',
+  ])
+
+  const check = (t, cwd, warnings) => {
+    t.equal(fs.readFileSync(cwd + '/hard', 'utf8'), 'hello', 'hard link made')
+    t.equal(fs.readFileSync(cwd + '/hard-dot', 'utf8'), 'hello',
+      'hard link with "." and empty parts in its linkpath made')
+    if (!isWindows) {
+      t.equal(fs.statSync(cwd + '/hard').ino,
+        fs.statSync(cwd + '/real/file').ino, 'hard link shares the inode')
+    }
+    t.equal(normPath(fs.readlinkSync(cwd + '/real/sym')), 'file',
+      'symlink made')
+    t.equal(fs.readFileSync(cwd + '/real/sym', 'utf8'), 'hello')
+    t.equal(normPath(fs.readlinkSync(cwd + '/real/up')), '..',
+      'symlink to the cwd itself made')
+    t.equal(normPath(fs.readlinkSync(cwd + '/dangling')), 'no/such/target',
+      'symlink to a missing target made')
+    t.throws(() => fs.lstatSync(cwd + '/hard-missing'), { code: 'ENOENT' },
+      'hard link to a missing target is not made')
+    t.equal(warnings.length, 1, 'only the missing hard link target warns')
+    t.equal(warnings[0][0], 'TAR_ENTRY_ERROR')
+    t.match(warnings[0][1], /ENOENT/,
+      'with the real error from the link itself')
+    t.end()
+  }
+
+  const cwds = {
+    'real cwd': t => t.testdir(),
+    // a junction on windows, which needs no extra privileges to make
+    'symlinked cwd': t => {
+      const dir = t.testdir({ real: {} })
+      fs.symlinkSync(path.resolve(dir, 'real'), path.resolve(dir, 'cwd'),
+        'junction')
+      return path.resolve(dir, 'cwd')
+    },
+  }
+
+  for (const [name, setup] of Object.entries(cwds)) {
+    t.test(name, t => {
+      t.test('async', t => {
+        const cwd = setup(t)
+        const warnings = []
+        new Unpack({
+          cwd,
+          onwarn: (c, w) => warnings.push([c, w]),
+        }).on('close', () => check(t, cwd, warnings)).end(data)
+      })
+
+      t.test('sync', t => {
+        const cwd = setup(t)
+        const warnings = []
+        new UnpackSync({
+          cwd,
+          onwarn: (c, w) => warnings.push([c, w]),
+        }).end(data)
+        check(t, cwd, warnings)
+      })
+
+      t.end()
+    })
+  }
+
+  t.end()
+})
