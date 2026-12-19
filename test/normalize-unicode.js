@@ -37,3 +37,44 @@ t.test('normalize with strip slashes', t => {
   }
   t.end()
 })
+
+// A long path is not kept in the cache. GHSA-7c32-79xj-j3jp.
+t.test('a long string', t => {
+  const long1 = (cafe1 + '/').repeat(100)
+  const long2 = (cafe2 + '/').repeat(100)
+  t.equal(normalize(long1), normalize(long2), 'matching unicodes')
+  t.equal(normalize(long1), 'CAFE\u0301/'.repeat(100), 'normalized')
+  t.end()
+})
+
+t.test('a long string is normalized each time, not cached', t => {
+  const { normalize: realNormalize } = String.prototype
+  let calls = 0
+  String.prototype.normalize = function (...args) {
+    calls++
+    return realNormalize.apply(this, args)
+  }
+  t.teardown(() => {
+    String.prototype.normalize = realNormalize
+  })
+
+  const long = 'not cached/'.repeat(100)
+  const long1 = normalize(long)
+  const long2 = normalize(long)
+  const longCalls = calls
+
+  calls = 0
+  const short = 'cached/'.repeat(10)
+  const short1 = normalize(short)
+  const short2 = normalize(short)
+  const shortCalls = calls
+  String.prototype.normalize = realNormalize
+
+  t.equal(long1, 'NOT CACHED/'.repeat(100))
+  t.equal(long2, 'NOT CACHED/'.repeat(100))
+  t.equal(longCalls, 2, 'long string is not cached')
+  t.equal(short1, 'CACHED/'.repeat(10))
+  t.equal(short2, 'CACHED/'.repeat(10))
+  t.equal(shortCalls, 1, 'short string is cached')
+  t.end()
+})
