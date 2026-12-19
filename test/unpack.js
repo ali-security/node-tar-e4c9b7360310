@@ -3474,3 +3474,107 @@ t.test('GHSA-34x7-hfp2-rc4v hardlink .. escape', t => {
 
   t.end()
 })
+
+t.test('drive-relative c:.. is checked after stripping the root', t => {
+  // CVE-2026-29786: a drive-relative root like `c:` hides the '..' part
+  // that follows it until the root is stripped off, so the '..' check has
+  // to look at the stripped path, for both the path and hardlink linkpath.
+  const data = makeTar([
+    {
+      type: 'Link',
+      path: 'hard-c',
+      linkpath: 'C:../t',
+    },
+    {
+      type: 'Link',
+      path: 'hard-x',
+      linkpath: 'c:..\\t',
+    },
+    {
+      type: 'Link',
+      path: 'hard-cc',
+      linkpath: 'C:C:../t',
+    },
+    {
+      type: 'File',
+      path: 'C:../e',
+      size: 1,
+    },
+    'e',
+    {
+      type: 'File',
+      path: 'c:..\\e',
+      size: 1,
+    },
+    'e',
+    {
+      type: 'File',
+      path: 'C:C:../e',
+      size: 1,
+    },
+    'e',
+    {
+      type: 'File',
+      path: 'C:foo',
+      size: 1,
+    },
+    'f',
+    {
+      type: 'SymbolicLink',
+      path: 'winrootdotslink',
+      linkpath: 'c:..\\foo\\bar',
+    },
+    '',
+    '',
+  ])
+
+  const expectWarnings = [
+    ['TAR_ENTRY_ERROR', "linkpath contains '..'", 'C:../t'],
+    ['TAR_ENTRY_ERROR', "linkpath contains '..'", 'c:..\\t'],
+    ['TAR_ENTRY_ERROR', "linkpath contains '..'", 'C:C:../t'],
+    ['TAR_ENTRY_ERROR', "path contains '..'", 'C:../e'],
+    ['TAR_ENTRY_ERROR', "path contains '..'", 'c:..\\e'],
+    ['TAR_ENTRY_ERROR', "path contains '..'", 'C:C:../e'],
+    ['TAR_ENTRY_INFO', 'stripping C: from absolute path', 'C:foo'],
+  ].map(([c, w, p]) => [c, w, normPath(p)])
+
+  const onwarn = warnings => (c, w, { path, linkpath }) =>
+    warnings.push([c, w, normPath(path || linkpath)])
+
+  const check = (dir, out, warnings, t) => {
+    t.strictSame(warnings, expectWarnings)
+    // nothing escaped the extraction target
+    t.strictSame(fs.readdirSync(dir), ['out'])
+    // only the benign entries were extracted
+    t.strictSame(fs.readdirSync(out).sort(), ['foo', 'winrootdotslink'])
+    t.equal(fs.readFileSync(path.resolve(out, 'foo'), 'utf8'), 'f')
+    // symlinks may still point outside with '..'
+    const sym = path.resolve(out, 'winrootdotslink')
+    t.ok(fs.lstatSync(sym).isSymbolicLink(), 'symlink created')
+    if (!isWindows) {
+      t.equal(fs.readlinkSync(sym), 'c:..\\foo\\bar')
+    }
+    t.end()
+  }
+
+  t.test('async', t => {
+    const warnings = []
+    const dir = t.testdir()
+    const out = path.resolve(dir, 'out')
+    mkdirp.sync(out)
+    new Unpack({ cwd: out, onwarn: onwarn(warnings) })
+      .on('close', () => check(dir, out, warnings, t))
+      .end(data)
+  })
+
+  t.test('sync', t => {
+    const warnings = []
+    const dir = t.testdir()
+    const out = path.resolve(dir, 'out')
+    mkdirp.sync(out)
+    new UnpackSync({ cwd: out, onwarn: onwarn(warnings) }).end(data)
+    check(dir, out, warnings, t)
+  })
+
+  t.end()
+})
