@@ -93,6 +93,43 @@ t.test('unicode shenanigans', t => {
   t.notOk(reserve([cafePath2], cafe2))
 })
 
+t.test('case folding shenanigans', t => {
+  // characters that case-fold into a different sequence on case
+  // insensitive filesystems (eg, macOS APFS) must collide with the
+  // sequence they fold to.  GHSA-r6q2-hw4h-h46w
+  const pairs = [
+    ['ﬀ', 'FF'],
+    ['ﬁ', 'fi'],
+    ['ß', 'SS'],
+    ['ẞ', 'ss'],
+    ['ſ', 's'],
+  ]
+  t.plan(pairs.length)
+  pairs.forEach(([lig, expanded], i) => {
+    t.test(`${lig} => ${expanded}`, t => {
+      let didLig = false
+      let didExpanded = false
+      const ligFn = done => {
+        t.equal(didLig, false, 'did ligature only once')
+        t.equal(didExpanded, false, 'did ligature before expansion')
+        didLig = true
+        setTimeout(done)
+      }
+      const expandedFn = done => {
+        t.equal(didLig, true, 'did ligature before expansion')
+        t.equal(didExpanded, false, 'did expansion only once')
+        didExpanded = true
+        done()
+        t.end()
+      }
+      t.ok(reserve([`l/i/g/${i}/${lig}`], ligFn),
+        'ligature starts right away')
+      t.notOk(reserve([`l/i/g/${i}/${expanded}`], expandedFn),
+        'expansion waits for the ligature')
+    })
+  })
+})
+
 t.test('absolute paths and trailing slash', t => {
   let calledA1 = false
   let calledA2 = false
