@@ -4283,20 +4283,27 @@ t.test('drive and UNC roots are stripped from linkpath on windows', t => {
 const SYMLINK_ERROR = 'TAR_SYMLINK_ERROR: Cannot extract through symbolic link'
 
 t.test('no linking through a symlink', t => {
-  // symbolic link chains made by the archive itself.  Their linkpaths look
-  // harmless, because path.resolve() collapses 'up/..' lexically and never
-  // asks the file system what 'up' really is.  With the cwd at '<dir>/x',
-  // 'a/b/escape' really leads to '<dir>', outside of the cwd.
+  // symbolic link chains through a link made by the archive itself.  Their
+  // linkpaths look harmless, because path.resolve() collapses 'up/..'
+  // lexically and never asks the file system what 'up' really is.  With
+  // the cwd at '<dir>/x', 'a/b/escape' really leads to '<dir>', outside of
+  // the cwd.  An archive cannot make a symlink with a '..' after a path
+  // portion, so 'a/b/escape' is on disk before the extraction, and only
+  // the 'up' link it goes through is made by the archive.
   const chains = {
-    'up/..': [
-      { type: 'SymbolicLink', path: 'a/b/up', linkpath: '../..' },
-      { type: 'SymbolicLink', path: 'a/b/escape', linkpath: 'up/..' },
-    ],
+    'up/..': {
+      escape: 'up/..',
+      entries: [
+        { type: 'SymbolicLink', path: 'a/b/up', linkpath: '../..' },
+      ],
+    },
     // the chain from the advisory
-    'c/up/../..': [
-      { type: 'SymbolicLink', path: 'a/b/c/up', linkpath: '../..' },
-      { type: 'SymbolicLink', path: 'a/b/escape', linkpath: 'c/up/../..' },
-    ],
+    'c/up/../..': {
+      escape: 'c/up/../..',
+      entries: [
+        { type: 'SymbolicLink', path: 'a/b/c/up', linkpath: '../..' },
+      ],
+    },
   }
   const types = ['Link', 'SymbolicLink']
 
@@ -4307,10 +4314,16 @@ t.test('no linking through a symlink', t => {
     path: /a.b.escape.exploited-file$/,
   }
 
-  const setup = t => path.resolve(t.testdir({
-    x: {},
-    'exploited-file': 'original content',
-  }), 'x')
+  // 'a/b/escape' is a junction on windows, which needs no extra privileges
+  // to make.
+  const setup = (t, escape) => {
+    const cwd = path.resolve(t.testdir({
+      x: { a: { b: {} } },
+      'exploited-file': 'original content',
+    }), 'x')
+    fs.symlinkSync(escape, cwd + '/a/b/escape', 'junction')
+    return cwd
+  }
 
   const checkWarnings = (t, warnings) => {
     t.strictSame(warnings.map(w => [w[0], w[1]]),
@@ -4341,10 +4354,10 @@ t.test('no linking through a symlink', t => {
     t.end()
   }
 
-  for (const [name, chain] of Object.entries(chains)) {
+  for (const [name, { escape, entries }] of Object.entries(chains)) {
     for (const type of types) {
       t.test(`${type} through ${name}`, t => {
-        const data = makeTar(chain.concat([
+        const data = makeTar(entries.concat([
           {
             type,
             path: 'exploit',
@@ -4356,7 +4369,7 @@ t.test('no linking through a symlink', t => {
         ]))
 
         t.test('async', t => {
-          const cwd = setup(t)
+          const cwd = setup(t, escape)
           const warnings = []
           new Unpack({
             cwd,
@@ -4368,7 +4381,7 @@ t.test('no linking through a symlink', t => {
         })
 
         t.test('sync', t => {
-          const cwd = setup(t)
+          const cwd = setup(t, escape)
           const warnings = []
           new UnpackSync({
             cwd,
@@ -4379,7 +4392,7 @@ t.test('no linking through a symlink', t => {
         })
 
         t.test('async strict', t => {
-          const cwd = setup(t)
+          const cwd = setup(t, escape)
           const errors = []
           new Unpack({ cwd, strict: true })
             .on('error', er => errors.push(er))
@@ -4391,7 +4404,7 @@ t.test('no linking through a symlink', t => {
         })
 
         t.test('sync strict', t => {
-          const cwd = setup(t)
+          const cwd = setup(t, escape)
           t.throws(() => new UnpackSync({ cwd, strict: true }).end(data),
             refused, 'thrown as an error')
           check(t, cwd)
