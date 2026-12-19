@@ -311,3 +311,91 @@ t.test('no negative size', t => {
   })
   t.end()
 })
+
+t.test('string fields stay string', t => {
+  const parsed = Pax.parse(
+    '14 path=12345\n18 linkpath=54321\n13 WAT=12345\n15 ctime=12345\n',
+  )
+  t.same(
+    parsed,
+    {
+      atime: null,
+      charset: null,
+      comment: null,
+      ctime: new Date('1970-01-01T03:25:45.000Z'),
+      gid: null,
+      gname: null,
+      linkpath: '54321',
+      mtime: null,
+      path: '12345',
+      size: null,
+      uid: null,
+      uname: null,
+      dev: null,
+      ino: null,
+      nlink: null,
+      global: false,
+    },
+  )
+  // t.same() is loose (12345 == '12345'), so check the types explicitly
+  t.equal(typeof parsed.path, 'string', 'numeric-looking path is a string')
+  t.equal(parsed.path, '12345')
+  t.equal(typeof parsed.linkpath, 'string',
+    'numeric-looking linkpath is a string')
+  t.equal(parsed.linkpath, '54321')
+  t.type(parsed.ctime, Date)
+  t.end()
+})
+
+t.test('every known pax key is parsed to its proper type', t => {
+  const parsed = Pax.parse(
+    '14 path=12345\n' +
+    '18 linkpath=54321\n' +
+    '15 charset=123\n' +
+    '15 comment=456\n' +
+    '13 gname=789\n' +
+    '14 uname=1000\n' +
+    '20 atime=1491436800\n' +
+    '20 mtime=1491436800\n' +
+    '15 ctime=12345\n' +
+    '12 size=100\n' +
+    '9 gid=20\n' +
+    '13 uid=24561\n' +
+    '18 SCHILY.dev=123\n' +
+    '18 SCHILY.ino=456\n' +
+    '18 SCHILY.nlink=2\n' +
+    '13 WAT=12345\n',
+    null,
+    false
+  )
+  t.same(parsed, {
+    atime: new Date('2017-04-06'),
+    charset: '123',
+    comment: '456',
+    ctime: new Date('1970-01-01T03:25:45.000Z'),
+    gid: 20,
+    gname: '789',
+    linkpath: '54321',
+    mtime: new Date('2017-04-06'),
+    path: '12345',
+    size: 100,
+    uid: 24561,
+    uname: '1000',
+    dev: 123,
+    ino: 456,
+    nlink: 2,
+    global: false,
+  })
+  for (const k of ['path', 'linkpath', 'charset', 'comment', 'gname', 'uname']) {
+    t.equal(typeof parsed[k], 'string', `${k} is a string`)
+  }
+  for (const k of ['size', 'gid', 'uid', 'dev', 'ino', 'nlink']) {
+    t.equal(typeof parsed[k], 'number', `${k} is a number`)
+  }
+  for (const k of ['atime', 'mtime', 'ctime']) {
+    t.type(parsed[k], Date, `${k} is a Date`)
+  }
+  t.notOk(Object.prototype.hasOwnProperty.call(parsed, 'WAT'),
+    'unknown keys are not kept')
+  t.end()
+})

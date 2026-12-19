@@ -8,6 +8,7 @@ const t = require('tap')
 const { Minipass } = require('minipass')
 
 const makeTar = require('./make-tar.js')
+const Pax = require('../lib/pax.js')
 const Header = require('../lib/header.js')
 const z = require('minizlib')
 const fs = require('fs')
@@ -3693,6 +3694,126 @@ t.test('CVE-2026-31802 drive-relative symlink linkpath escape', t => {
     }
     t.end()
   })
+
+  t.end()
+})
+
+// Helper for 'numeric pax/entry name discernment' test:
+// A PAX header entry with a numeric-looking path (e.g. "12345") must be
+// extracted as a file named "12345", not crash or skip, in strict and non-strict.
+const makePaxNameData = (paxName, entryName) => {
+  const paxHeader = new Pax({ path: paxName, size: '12345\n'.length }, false)
+  const paxData = paxHeader.encode()
+  return makeTar([
+    paxData,
+    {
+      type: 'File',
+      path: entryName,
+      mode: 0o755,
+      ctime: new Date('2000-01-01T00:00:00.000Z'),
+      mtime: new Date('2000-01-01T00:00:00.000Z'),
+      size: '12345\n'.length,
+    },
+    '12345\n',
+    '',
+    '',
+  ])
+}
+
+// use short numbered dirs rather than t.testdir(), so that the long test
+// names don't push the fixture paths past the Windows path length limit
+let paxNameDirs = 0
+const makePaxNameDir = () => {
+  const dir = path.resolve(unpackdir, 'pax-num-' + (++paxNameDirs))
+  mkdirp.sync(dir)
+  return dir
+}
+
+for (const strict of [true, false]) {
+  for (const paxName of ['12345', 'abcde']) {
+    for (const entryName of ['12345', 'abcde']) {
+      const label = 'numeric pax/entry name discernment' +
+        ` strict=${strict} paxName=${paxName} entryName=${entryName}`
+      const data = makePaxNameData(paxName, entryName)
+
+      t.test(label + ' sync', t => {
+        const cwd = makePaxNameDir()
+        new UnpackSync({ strict, cwd }).end(data)
+        t.equal(fs.readFileSync(cwd + '/' + paxName, 'utf8'), '12345\n')
+        t.end()
+      })
+
+      t.test(label + ' async', t => {
+        const cwd = makePaxNameDir()
+        new Unpack({ strict, cwd }).on('end', () => {
+          t.equal(fs.readFileSync(cwd + '/' + paxName, 'utf8'), '12345\n')
+          t.end()
+        }).end(data)
+      })
+    }
+  }
+}
+
+t.test('numeric pax path/linkpath on non-file entries', t => {
+  // CVE-2026-59871: numeric-looking pax path/linkpath values must stay
+  // strings for directories, symlinks and hardlinks as well, rather than
+  // turning into numbers that crash the path checks in the unpacker.
+  const data = makeTar([
+    new Pax({ path: '12345' }, false).encode(),
+    {
+      type: 'Directory',
+      path: 'dir',
+      mode: 0o755,
+    },
+    new Pax({ path: '54321', size: 'target\n'.length }, false).encode(),
+    {
+      type: 'File',
+      path: 'file',
+      mode: 0o644,
+      size: 'target\n'.length,
+    },
+    'target\n',
+    new Pax({ path: '67890', linkpath: '54321' }, false).encode(),
+    {
+      type: 'SymbolicLink',
+      path: 'symlink',
+      linkpath: 'placeholder',
+    },
+    new Pax({ path: '24680', linkpath: '54321' }, false).encode(),
+    {
+      type: 'Link',
+      path: 'hardlink',
+      linkpath: 'placeholder',
+    },
+    '',
+    '',
+  ])
+
+  const check = (cwd, t) => {
+    t.ok(fs.statSync(cwd + '/12345').isDirectory(), 'directory created')
+    t.equal(fs.readFileSync(cwd + '/54321', 'utf8'), 'target\n')
+    t.ok(fs.lstatSync(cwd + '/67890').isSymbolicLink(), 'symlink created')
+    t.equal(fs.readlinkSync(cwd + '/67890'), '54321', 'symlink target')
+    t.equal(fs.readFileSync(cwd + '/24680', 'utf8'), 'target\n',
+      'hardlink created')
+    for (const p of ['dir', 'file', 'symlink', 'hardlink', 'placeholder']) {
+      t.throws(() => fs.lstatSync(cwd + '/' + p), `${p} not created`)
+    }
+    t.end()
+  }
+
+  for (const strict of [true, false]) {
+    t.test(`strict=${strict} sync`, t => {
+      const cwd = makePaxNameDir()
+      new UnpackSync({ strict, cwd }).end(data)
+      check(cwd, t)
+    })
+
+    t.test(`strict=${strict} async`, t => {
+      const cwd = makePaxNameDir()
+      new Unpack({ strict, cwd }).on('end', () => check(cwd, t)).end(data)
+    })
+  }
 
   t.end()
 })

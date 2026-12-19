@@ -3,6 +3,8 @@
 const t = require('tap')
 const nock = require('nock')
 const x = require('../lib/extract.js')
+const Pax = require('../lib/pax.js')
+const makeTar = require('./make-tar.js')
 const path = require('path')
 const fs = require('fs')
 const extractdir = path.resolve(__dirname, 'fixtures/extract')
@@ -349,3 +351,57 @@ t.test('brotli', async t => {
     t.end()
   })
 })
+
+// A PAX header entry with a numeric-looking path (e.g. "12345") must be
+// extracted as a file named "12345", not crash or skip, in strict and non-strict.
+const makePaxExtractData = (paxName, entryName) => {
+  const paxHeader = new Pax({ path: paxName, size: '12345\n'.length }, false)
+  const paxData = paxHeader.encode()
+  return makeTar([
+    paxData,
+    {
+      type: 'File',
+      path: entryName,
+      mode: 0o755,
+      ctime: new Date('2000-01-01T00:00:00.000Z'),
+      mtime: new Date('2000-01-01T00:00:00.000Z'),
+      size: '12345\n'.length,
+    },
+    '12345\n',
+    '',
+    '',
+  ])
+}
+
+// use short numbered dirs rather than t.testdir(), so that the long test
+// names don't push the fixture paths past the Windows path length limit
+let paxExtractDirs = 0
+const makePaxExtractDir = data => {
+  const dir = path.resolve(extractdir, 'pax-num-' + (++paxExtractDirs))
+  mkdirp.sync(dir)
+  fs.writeFileSync(path.resolve(dir, 'tarFile'), data)
+  return dir
+}
+
+for (const strict of [true, false]) {
+  for (const paxName of ['12345', 'abcde']) {
+    for (const entryName of ['12345', 'abcde']) {
+      const label = 'numeric pax/entry name discernment' +
+        ` strict=${strict} paxName=${paxName} entryName=${entryName}`
+      const data = makePaxExtractData(paxName, entryName)
+
+      t.test(label + ' sync', t => {
+        const dir = makePaxExtractDir(data)
+        x({ strict, sync: true, cwd: dir, file: dir + '/tarFile' })
+        t.equal(fs.readFileSync(dir + '/' + paxName, 'utf8'), '12345\n')
+        t.end()
+      })
+
+      t.test(label + ' async', async t => {
+        const dir = makePaxExtractDir(data)
+        await x({ strict, cwd: dir, file: dir + '/tarFile' })
+        t.equal(fs.readFileSync(dir + '/' + paxName, 'utf8'), '12345\n')
+      })
+    }
+  }
+}
